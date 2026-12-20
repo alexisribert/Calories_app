@@ -69,11 +69,11 @@ DEFAULT_CONFIG = {
 
 # Produits unitaires moyens pré-remplis au premier lancement (modifiables dans Sheets)
 SEED_CATALOGUE = [
-    ["MAN-OEUF-M", "Œuf entier (calibre M)", "Générique", "œuf", 55.0, 143.0, 12.6, 78.7, 6.9],
-    ["MAN-BLANC-OEUF", "Blanc d'œuf", "Générique", "unité", 33.0, 52.0, 10.9, 17.2, 3.6],
-    ["MAN-PAIN-MIE", "Pain de mie", "Générique", "tranche", 35.0, 265.0, 8.5, 92.8, 3.0],
-    ["MAN-BANANE", "Banane moyenne", "Générique", "unité", 120.0, 90.0, 1.1, 108.0, 1.3],
-    ["MAN-POMME", "Pomme moyenne", "Générique", "unité", 150.0, 54.0, 0.3, 81.0, 0.5],
+    ["MAN-OEUF-M", "Œuf entier (calibre M)", "Générique", "œuf", 55, 143, 12.6, 78.7, 6.9],
+    ["MAN-BLANC-OEUF", "Blanc d'œuf", "Générique", "unité", 33, 52, 10.9, 17.2, 3.6],
+    ["MAN-PAIN-MIE", "Pain de mie", "Générique", "tranche", 35, 265, 8.5, 92.8, 3.0],
+    ["MAN-BANANE", "Banane moyenne", "Générique", "unité", 120, 90, 1.1, 108, 1.3],
+    ["MAN-POMME", "Pomme moyenne", "Générique", "unité", 150, 54, 0.3, 81, 0.5],
 ]
 
 # Jeu de secours si le fichier Ciqual 2025 n'est pas encore déposé dans data/
@@ -147,10 +147,34 @@ def _clean_cell(val: Any) -> Any:
     if isinstance(val, (float, np.floating)):
         if np.isnan(val) or np.isinf(val):
             return 0.0
-        return float(val)
+        f = float(val)
+        return int(f) if f.is_integer() else f
     if isinstance(val, (int, np.integer)):
         return int(val)
     return str(val)
+
+
+def _to_sheet_float(val: Any) -> float:
+    """Convertit une cellule Google Sheets (nombre brut ou texte FR/EN) en float."""
+    if val is None or isinstance(val, bool):
+        return 0.0
+    if isinstance(val, (int, float, np.number)):
+        f = float(val)
+        return 0.0 if (np.isnan(f) or np.isinf(f)) else f
+    s = str(val).strip().replace("\u00a0", "").replace(" ", "")
+    if not s:
+        return 0.0
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        s = s.replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return 0.0
 
 
 def _parse_float(val: Any) -> float | None:
@@ -228,25 +252,51 @@ def _ensure_worksheet(
             value_input_option="RAW",
         )
         if seed_rows:
-            ws.append_rows(seed_rows, value_input_option="RAW")
+            cleaned_seed = [[_clean_cell(c) for c in r] for r in seed_rows]
+            ws.append_rows(cleaned_seed, value_input_option="RAW")
     elif created and seed_rows:
-        ws.append_rows(seed_rows, value_input_option="RAW")
+        cleaned_seed = [[_clean_cell(c) for c in r] for r in seed_rows]
+        ws.append_rows(cleaned_seed, value_input_option="RAW")
     return ws
+
+
+def _read_sheet_df(ws: gspread.Worksheet, expected_cols: list[str]) -> pd.DataFrame:
+    """Lit un onglet en valeurs brutes (évite les pièges de formatage/locale)."""
+    end_col = _col_letter(len(expected_cols))
+    rows = ws.get(
+        f"A:{end_col}",
+        value_render_option="UNFORMATTED_VALUE",
+        date_time_render_option="FORMATTED_STRING",
+    )
+    if not rows or len(rows) <= 1:
+        return pd.DataFrame(columns=expected_cols)
+
+    headers = [str(h).strip() for h in rows[0]]
+    data_rows = []
+    for r in rows[1:]:
+        if not any(str(cell).strip() for cell in r):
+            continue
+        padded = list(r) + [""] * max(0, len(headers) - len(r))
+        data_rows.append(padded[: len(headers)])
+
+    if not data_rows:
+        return pd.DataFrame(columns=expected_cols)
+
+    df = pd.DataFrame(data_rows, columns=headers)
+    for col in expected_cols:
+        if col not in df.columns:
+            df[col] = ""
+    return df[expected_cols].copy()
 
 
 @st.cache_data(ttl=120, show_spinner=False)
 def load_journal() -> pd.DataFrame:
     ws = _ensure_worksheet(SHEET_JOURNAL, JOURNAL_COLS)
-    records = ws.get_all_records()
-    if not records:
-        return pd.DataFrame(columns=JOURNAL_COLS)
-    df = pd.DataFrame(records)
-    for col in JOURNAL_COLS:
-        if col not in df.columns:
-            df[col] = ""
-    df = df[JOURNAL_COLS].copy()
+    df = _read_sheet_df(ws, JOURNAL_COLS)
+    if df.empty:
+        return df
     for col in ["quantite", "kcal_par_qte", "prot_par_qte", "calories", "proteines"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+        df[col] = df[col].apply(_to_sheet_float)
     for col in ["id", "date", "horodatage", "type_entree", "code_source", "nom", "mode_etat", "unite", "notes"]:
         df[col] = df[col].fillna("").astype(str)
     return df
@@ -297,17 +347,19 @@ def delete_journal_entries(entry_ids: list[str]) -> None:
 @st.cache_data(ttl=120, show_spinner=False)
 def load_config() -> dict[str, float]:
     seed = [
-        ["objectif_calories", DEFAULT_CONFIG["objectif_calories"], datetime.now().isoformat(timespec="seconds")],
-        ["objectif_proteines", DEFAULT_CONFIG["objectif_proteines"], datetime.now().isoformat(timespec="seconds")],
+        ["objectif_calories", _clean_cell(DEFAULT_CONFIG["objectif_calories"]), datetime.now().isoformat(timespec="seconds")],
+        ["objectif_proteines", _clean_cell(DEFAULT_CONFIG["objectif_proteines"]), datetime.now().isoformat(timespec="seconds")],
     ]
     ws = _ensure_worksheet(SHEET_CONFIG, CONFIG_COLS, seed_rows=seed)
-    records = ws.get_all_records()
+    df = _read_sheet_df(ws, CONFIG_COLS)
     cfg = dict(DEFAULT_CONFIG)
-    for rec in records:
-        cle = str(rec.get("cle", "")).strip()
+    if df.empty:
+        return cfg
+    for _, rec in df.iterrows():
+        cle = str(rec["cle"]).strip()
         if cle in cfg:
-            val = _parse_float(rec.get("valeur"))
-            if val is not None and val > 0:
+            val = _to_sheet_float(rec["valeur"])
+            if val > 0:
                 cfg[cle] = val
     return cfg
 
@@ -336,16 +388,11 @@ def save_config(objectif_calories: float, objectif_proteines: float) -> None:
 @st.cache_data(ttl=120, show_spinner=False)
 def load_catalogue() -> pd.DataFrame:
     ws = _ensure_worksheet(SHEET_CATALOGUE, CATALOGUE_COLS, seed_rows=SEED_CATALOGUE)
-    records = ws.get_all_records()
-    if not records:
-        return pd.DataFrame(columns=CATALOGUE_COLS)
-    df = pd.DataFrame(records)
-    for col in CATALOGUE_COLS:
-        if col not in df.columns:
-            df[col] = ""
-    df = df[CATALOGUE_COLS].copy()
+    df = _read_sheet_df(ws, CATALOGUE_COLS)
+    if df.empty:
+        return df
     for col in ["poids_unite_g", "kcal_100g", "prot_100g", "kcal_unite", "prot_unite"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+        df[col] = df[col].apply(_to_sheet_float)
     for col in ["code_source", "nom", "marque", "unite"]:
         df[col] = df[col].fillna("").astype(str)
     return df
